@@ -63,10 +63,14 @@ enum PanelCorner: String, CaseIterable, Identifiable {
 }
 
 enum PanelSection: String, CaseIterable, Identifiable {
-    case cpuHistory, memory, memoryDetail, gpu, disks, network, battery, sensors, processes
+    case cpuDetail, cpuHistory, memory, memoryDetail, gpu, disks, diskActivity, network, networkDetail,
+         battery, sensors, processes
     var id: String { rawValue }
     var label: String {
         switch self {
+        case .cpuDetail: return "CPU cores, user/system & load"
+        case .diskActivity: return "Disk read/write speed"
+        case .networkDetail: return "Local IP & data totals"
         case .cpuHistory: return "CPU history"
         case .memory: return "Memory"
         case .memoryDetail: return "Memory pressure & swap"
@@ -80,7 +84,10 @@ enum PanelSection: String, CaseIterable, Identifiable {
     }
     /// Sections that only exist in the direct (non-sandboxed) edition.
     var directOnly: Bool { self == .sensors || self == .processes }
-    static let defaults: Set<PanelSection> = [.cpuHistory, .memory, .memoryDetail, .gpu, .disks, .network, .battery]
+    static let defaults: Set<PanelSection> = [.cpuDetail, .cpuHistory, .memory, .memoryDetail, .gpu, .disks,
+                                              .diskActivity, .network, .networkDetail, .battery]
+    /// Sections added in 1.2: switched on once for people who already saved a section list.
+    static let addedIn12: Set<PanelSection> = [.cpuDetail, .diskActivity, .networkDetail]
 }
 
 /// All user settings, backed by UserDefaults. Every change publishes objectWillChange once.
@@ -93,6 +100,7 @@ final class Preferences: ObservableObject {
         static let menuItems = "menuBarItems", menuStyle = "menuBarStyle", interval = "updateInterval"
         static let theme = "panelTheme", size = "panelSize", corner = "panelCorner", sections = "panelSections"
         static let alerts = "alertSettings", checkUpdates = "checkForUpdates"
+        static let sections12 = "panelSections12Added"
     }
 
     @Published var menuBarItems: Set<MenuBarItem> { didSet { d.set(menuBarItems.map(\.rawValue).sorted(), forKey: Key.menuItems) } }
@@ -118,7 +126,9 @@ final class Preferences: ObservableObject {
         size = PanelSize(rawValue: d.string(forKey: Key.size) ?? "") ?? .regular
         corner = PanelCorner(rawValue: d.string(forKey: Key.corner) ?? "") ?? .custom
         if let list = d.stringArray(forKey: Key.sections) {
-            sections = Set(list.compactMap(PanelSection.init))
+            var set = Set(list.compactMap(PanelSection.init))
+            if !d.bool(forKey: Key.sections12) { set.formUnion(PanelSection.addedIn12) }
+            sections = set
         } else {
             sections = PanelSection.defaults
         }
@@ -128,6 +138,10 @@ final class Preferences: ObservableObject {
             alerts = AlertSettings()
         }
         checkForUpdates = d.object(forKey: Key.checkUpdates) as? Bool ?? true
+        if !d.bool(forKey: Key.sections12) {
+            d.set(sections.map(\.rawValue).sorted(), forKey: Key.sections)
+            d.set(true, forKey: Key.sections12)
+        }
     }
 
     func shows(_ s: PanelSection) -> Bool {

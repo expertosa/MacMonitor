@@ -37,6 +37,23 @@ public enum Fmt {
         return "\(s)s"
     }
 
+    /// Decimal totals: "820 MB", "3.4 GB", "1.20 TB".
+    public static func bytes(_ b: UInt64) -> String {
+        let d = Double(b)
+        switch d {
+        case ..<1_000_000:          return String(format: "%.0f KB", d / 1_000)
+        case ..<1_000_000_000:      return String(format: "%.0f MB", d / 1_000_000)
+        case ..<1_000_000_000_000:  return String(format: "%.1f GB", d / 1_000_000_000)
+        default:                    return String(format: "%.2f TB", d / 1_000_000_000_000)
+        }
+    }
+
+    /// Memory sizes (binary): "1.4 GB", "820 MB".
+    public static func mem(_ b: UInt64) -> String {
+        let gib = Double(b) / 1_073_741_824
+        return gib >= 1 ? String(format: "%.1f GB", gib) : String(format: "%.0f MB", gib * 1024)
+    }
+
     public static func temp(_ celsius: Double) -> String { String(format: "%.0f°", celsius) }
     public static func watts(_ w: Double) -> String { String(format: w < 10 ? "%.1f W" : "%.0f W", w) }
 }

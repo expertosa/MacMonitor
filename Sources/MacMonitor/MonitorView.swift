@@ -52,13 +52,19 @@ struct MonitorView: View {
         let style = prefs.panelStyle
         let s = sampler.snapshot
         VStack(spacing: 0) {
-            PanelHeader(title: snapshotMode ? "MacBook Pro" : LocalHost.name,
-                        subtitle: "up " + Fmt.duration(ProcessInfo.processInfo.systemUptime))
+            PanelHeader(title: snapshotMode ? "MacBook Pro" : LocalHost.name, subtitle: headerSubtitle(s))
 
             VStack(alignment: .leading, spacing: style.s(Theme.sectionSpacing)) {
                 VStack(spacing: style.s(10)) {
-                    CPURing(load: s.cpu, diameter: style.s(110), innerDiameter: style.s(46))
-                        .frame(maxWidth: .infinity)
+                    if prefs.shows(.cpuDetail) {
+                        HStack(alignment: .center, spacing: style.s(12)) {
+                            CPURing(load: s.cpu, diameter: style.s(88), innerDiameter: style.s(37))
+                            CPUDetail(s: s)
+                        }
+                    } else {
+                        CPURing(load: s.cpu, diameter: style.s(110), innerDiameter: style.s(46))
+                            .frame(maxWidth: .infinity)
+                    }
                     if prefs.shows(.cpuHistory) {
                         VStack(alignment: .leading, spacing: 6) {
                             SectionRow(icon: "waveform.path.ecg", title: "Last \(historyLabel)",
@@ -76,6 +82,9 @@ struct MonitorView: View {
                                      detail: "\(Fmt.gb(s.memory.used)) of \(Fmt.gb(s.memory.total)) GB used",
                                      fraction: s.memFraction)
                         if prefs.shows(.memoryDetail) {
+                            if let app = s.memory.app, let wired = s.memory.wired, let comp = s.memory.compressed {
+                                DetailLine(text: "App \(Fmt.mem(app)) · Wired \(Fmt.mem(wired)) · Compressed \(Fmt.mem(comp))")
+                            }
                             DetailLine(text: memoryDetail(s.memory),
                                        warning: s.memory.pressure == .critical || s.memory.pressure == .warning)
                         }
@@ -87,9 +96,16 @@ struct MonitorView: View {
                 }
 
                 if prefs.shows(.battery), let b = s.battery {
-                    MeterSection(icon: batteryIcon(b), title: "Battery",
-                                 value: String(format: "%.0f%%", b.percent),
-                                 detail: batteryDetail(b), fraction: b.percent / 100)
+                    VStack(alignment: .leading, spacing: 3) {
+                        MeterSection(icon: batteryIcon(b), title: "Battery",
+                                     value: String(format: "%.0f%%", b.percent),
+                                     detail: batteryDetail(b), fraction: b.percent / 100)
+                        if b.healthPercent != nil || b.cycles != nil {
+                            DetailLine(text: [b.healthPercent.map { "Health \($0)%" }, b.cycles.map { "\($0) cycles" }]
+                                .compactMap { $0 }.joined(separator: " · "),
+                                       warning: (b.healthPercent ?? 100) < 80)
+                        }
+                    }
                 }
 
                 #if !APPSTORE
@@ -108,12 +124,25 @@ struct MonitorView: View {
                     }
                 }
 
+                if prefs.shows(.disks), prefs.shows(.diskActivity), let io = s.diskIO {
+                    VStack(alignment: .leading, spacing: 6) {
+                        SectionRow(icon: "arrow.up.arrow.down.circle", title: "Disk activity", value: nil)
+                        HStack(spacing: 6) {
+                            RateChip(arrow: "R", rate: Fmt.rate(io.read))
+                            RateChip(arrow: "W", rate: Fmt.rate(io.write))
+                        }
+                    }
+                }
+
                 if prefs.shows(.network) {
                     VStack(alignment: .leading, spacing: 6) {
                         SectionRow(icon: "network", title: "Network", value: nil)
                         HStack(spacing: 6) {
                             RateChip(arrow: "↓", rate: Fmt.rate(s.netIn))
                             RateChip(arrow: "↑", rate: Fmt.rate(s.netOut))
+                        }
+                        if prefs.shows(.networkDetail) {
+                            DetailLine(text: "\(s.localIP ?? "offline") · total ↓\(Fmt.bytes(s.netTotalIn)) ↑\(Fmt.bytes(s.netTotalOut))")
                         }
                     }
                 }
@@ -152,6 +181,19 @@ struct MonitorView: View {
         .clipShape(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous))
         .environment(\.panelStyle, style)
         .environment(\.colorScheme, style.palette.isDark ? .dark : .light)
+    }
+
+    /// "up 9d 8h" (wall clock, includes sleep) plus the thermal state when macOS is throttling.
+    private func headerSubtitle(_ s: Snapshot) -> String {
+        let since = SystemInfo.bootTime().map { Date().timeIntervalSince($0) } ?? ProcessInfo.processInfo.systemUptime
+        var t = "up " + Fmt.duration(since)
+        switch s.thermal {
+        case .fair: t += " · thermal fair"
+        case .serious: t += " · thermal serious"
+        case .critical: t += " · thermal critical"
+        default: break
+        }
+        return t
     }
 
     private var historyLabel: String {
@@ -194,6 +236,64 @@ struct MonitorView: View {
         return parts.joined(separator: "  ")
     }
     #endif
+}
+
+/// Right of the (smaller) CPU ring: user / system / load and one bar per core.
+struct CPUDetail: View {
+    @Environment(\.panelStyle) private var style
+    let s: Snapshot
+
+    var body: some View {
+        let p = style.palette
+        VStack(alignment: .leading, spacing: style.s(4)) {
+            line("User", Fmt.pct(s.cpuUser), dot: p.accent)
+            line("System", Fmt.pct(s.cpuSystem), dot: p.label.opacity(0.7))
+            if s.load.count == 3 { line("Load", String(format: "%.2f", s.load[0]), dot: nil) }
+            if !s.perCore.isEmpty {
+                CoreBars(values: s.perCore, fill: p.accent, track: p.well)
+                    .frame(height: style.s(20))
+                    .padding(.top, 2)
+                Text("\(s.perCore.count) cores" + (SystemInfo.coreLayout.map { " · \($0)" } ?? ""))
+                    .font(style.font(9, .medium))
+                    .foregroundColor(p.ink.opacity(0.55))
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func line(_ key: String, _ value: String, dot: Color?) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(dot ?? .clear).frame(width: 6, height: 6)
+            Text(key).font(style.font(10.5, .medium)).foregroundColor(style.palette.label)
+            Spacer(minLength: 4)
+            Text(value).font(style.valueFont).foregroundColor(style.palette.ink)
+        }
+    }
+}
+
+/// One small vertical bar per logical core, drawn in a single Canvas layer.
+struct CoreBars: View {
+    let values: [Double]
+    let fill: Color
+    let track: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard !values.isEmpty, size.width > 0 else { return }
+            let gap: CGFloat = values.count > 12 ? 1.5 : 3
+            let w = max(1, (size.width - gap * CGFloat(values.count - 1)) / CGFloat(values.count))
+            let r = min(2, w / 2)
+            for (i, v) in values.enumerated() {
+                let x = CGFloat(i) * (w + gap)
+                ctx.fill(Path(roundedRect: CGRect(x: x, y: 0, width: w, height: size.height), cornerRadius: r),
+                         with: .color(track))
+                let h = max(1.5, CGFloat(min(max(v, 0), 1)) * size.height)
+                ctx.fill(Path(roundedRect: CGRect(x: x, y: size.height - h, width: w, height: h), cornerRadius: r),
+                         with: .color(fill))
+            }
+        }
+    }
 }
 
 struct DetailLine: View {

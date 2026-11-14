@@ -2,6 +2,25 @@
 
 All notable changes to Monitor CTRL. Versions follow the `VERSION` file and `vX.Y.Z` git tags.
 
+## [Unreleased]
+
+### Added
+- **CPU detail** (panel section, on by default): per-core bars, user / system split, 1-minute load
+  average and the P/E core layout on Apple Silicon, next to a smaller CPU ring.
+- **Memory breakdown**: App / Wired / Compressed (Activity Monitor terms) under memory pressure & swap.
+- **Disk activity**: live read / write throughput from the IOBlockStorageDriver statistics (sandbox-safe).
+- **Network detail**: local IPv4 address and total data received / sent since boot.
+- **Battery health** (full-charge vs. design capacity) and cycle count, read from AppleSmartBattery
+  (also from `BatteryData` on newer macOS).
+- Header uptime now counts time asleep (`kern.boottime`) and shows the thermal state when macOS throttles.
+- **Copy Public IP Address** menu item (direct edition): one request to api.ipify.org, only on click.
+- The new sections are switched on once for people who already saved a section list.
+
+### Changed
+- The panel-only readers (GPU, disk activity, top processes) and SwiftUI redraws pause while the
+  desktop panel is hidden or completely covered by windows (window occlusion). The menu bar, alerts
+  and widgets keep updating.
+
 ## [1.1.0]
 
 ### Added

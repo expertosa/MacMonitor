@@ -14,9 +14,11 @@ and your **Linux and Mac servers over plain SSH**, with nothing to install on th
 **This Mac**
 - Menu bar: choose any of CPU, memory, GPU, network, battery, CPU temperature — as text or with a
   small CPU graph.
-- Desktop panel that sits behind your windows on every Space: CPU ring + history, memory (with
-  pressure and swap), GPU, battery (charge, power draw, time left), temperatures and fans,
-  every local disk, network, and the top 3 processes. Warm, dark or system theme; three sizes;
+- Desktop panel that sits behind your windows on every Space: CPU ring + history, per-core bars,
+  user/system split and load average, memory (App / Wired / Compressed, pressure and swap), GPU,
+  battery (charge, power draw, time left, health and cycle count), temperatures and fans, every
+  local disk with live read/write speed, network (local IP and totals since boot), and the top 3
+  processes. Panel-only readers pause while the panel is hidden or covered by windows. Warm, dark or system theme; three sizes;
   pin it to a screen corner or drag it anywhere.
 - Widgets (Notification Center, and the desktop on macOS 14+): *This Mac* in small, medium and
   large; the large one also lists your servers.

@@ -34,6 +34,10 @@ public struct MemoryStats: Equatable, Codable, Sendable {
     public var swapUsed: UInt64 = 0
     public var swapTotal: UInt64 = 0
     public var pressure: MemoryPressure = .unknown
+    // Activity Monitor breakdown (optional so older stored snapshots still decode).
+    public var app: UInt64?              // internal - purgeable pages
+    public var wired: UInt64?
+    public var compressed: UInt64?
     public init() {}
     public var fraction: Double { total > 0 ? Double(used) / Double(total) : 0 }
 }
@@ -44,9 +48,13 @@ public struct BatteryStats: Equatable, Codable, Sendable {
     public var onAC: Bool
     public var watts: Double?             // battery charge/discharge power
     public var minutesRemaining: Int?     // to empty (on battery) or full (charging)
-    public init(percent: Double, charging: Bool, onAC: Bool, watts: Double? = nil, minutesRemaining: Int? = nil) {
+    public var healthPercent: Int?        // full-charge (nominal) capacity vs. design capacity
+    public var cycles: Int?
+    public init(percent: Double, charging: Bool, onAC: Bool, watts: Double? = nil, minutesRemaining: Int? = nil,
+                healthPercent: Int? = nil, cycles: Int? = nil) {
         self.percent = percent; self.charging = charging; self.onAC = onAC
         self.watts = watts; self.minutesRemaining = minutesRemaining
+        self.healthPercent = healthPercent; self.cycles = cycles
     }
 }
 
@@ -73,6 +81,14 @@ public final class LocalStatsReader {
     private var netMIB: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
     private var netBuf = [UInt8]()
     private var prevNet: (rx: UInt64, tx: UInt64, time: TimeInterval)?
+    private var prevDisk: (read: UInt64, write: UInt64, time: TimeInterval)?
+
+    /// Filled by `cpuLoad()`: user (+nice) and system shares of all cores, and each core's busy fraction.
+    public private(set) var cpuUser: Double = 0
+    public private(set) var cpuSystem: Double = 0
+    public private(set) var perCore: [Double] = []
+    /// Cumulative bytes received / sent on all non-loopback interfaces (since boot), from the last call.
+    public private(set) var netTotals: (rx: UInt64, tx: UInt64) = (0, 0)
 
     public init() {}
 
@@ -98,17 +114,29 @@ public final class LocalStatsReader {
 
         var busy: UInt64 = 0
         var total: UInt64 = 0
+        var user: UInt64 = 0
+        var system: UInt64 = 0
+        var cores = [Double](repeating: 0, count: Int(cpuCount))
         for core in 0..<Int(cpuCount) {
             let base = core * states
+            var coreBusy: UInt64 = 0, coreTotal: UInt64 = 0
             for state in 0..<states {
                 let now = UInt32(bitPattern: info[base + state])
                 let delta = UInt64(now &- prevCPUTicks[base + state])   // wrap-safe
                 prevCPUTicks[base + state] = now
-                total &+= delta
-                if state != Int(CPU_STATE_IDLE) { busy &+= delta }
+                coreTotal &+= delta
+                if state != Int(CPU_STATE_IDLE) { coreBusy &+= delta }
+                if state == Int(CPU_STATE_SYSTEM) { system &+= delta }
+                else if state == Int(CPU_STATE_USER) || state == Int(CPU_STATE_NICE) { user &+= delta }
             }
+            busy &+= coreBusy
+            total &+= coreTotal
+            cores[core] = coreTotal > 0 ? min(1, Double(coreBusy) / Double(coreTotal)) : 0
         }
         guard hadBaseline, total > 0 else { return nil }
+        cpuUser = Double(user) / Double(total)
+        cpuSystem = Double(system) / Double(total)
+        perCore = cores
         return min(1, Double(busy) / Double(total))
     }
 
@@ -131,6 +159,10 @@ public final class LocalStatsReader {
             let pages = UInt64(stats.active_count) + UInt64(stats.wire_count)
                       + UInt64(stats.compressor_page_count)
             m.used = min(pages * pageSize, memTotal)
+            let internalPages = UInt64(stats.internal_page_count), purgeable = UInt64(stats.purgeable_count)
+            m.app = (internalPages > purgeable ? internalPages - purgeable : 0) * pageSize
+            m.wired = UInt64(stats.wire_count) * pageSize
+            m.compressed = UInt64(stats.compressor_page_count) * pageSize
         }
         var swap = xsw_usage()
         var size = MemoryLayout<xsw_usage>.size
@@ -187,6 +219,7 @@ public final class LocalStatsReader {
     /// (download, upload) bytes/s since the previous call; nil on the first call.
     public func networkRates() -> (rx: Double, tx: Double)? {
         guard let c = interfaceCounters() else { return nil }
+        netTotals = c
         let now = ProcessInfo.processInfo.systemUptime
         defer { prevNet = (c.rx, c.tx, now) }
         guard let p = prevNet, now > p.time else { return nil }
@@ -247,9 +280,11 @@ public final class LocalStatsReader {
             let onAC = (desc[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
             let key = charging ? kIOPSTimeToFullChargeKey : kIOPSTimeToEmptyKey
             let minutes = (desc[key] as? NSNumber)?.intValue
+            let health = Self.batteryHealth()
             return BatteryStats(percent: maximum > 0 ? min(100, current / maximum * 100) : 0,
                                 charging: charging, onAC: onAC, watts: Self.batteryWatts(),
-                                minutesRemaining: (minutes ?? -1) > 0 ? minutes : nil)
+                                minutesRemaining: (minutes ?? -1) > 0 ? minutes : nil,
+                                healthPercent: health.percent, cycles: health.cycles)
         }
         return nil
     }
@@ -272,6 +307,50 @@ public final class LocalStatsReader {
         return abs(Double(mv) * Double(ma)) / 1_000_000
     }
 
+    /// Health (nominal full-charge capacity / design capacity) and cycle count. Newer macOS
+    /// versions keep the capacities only inside the "BatteryData" dictionary.
+    static func batteryHealth() -> (percent: Int?, cycles: Int?) {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard service != 0 else { return (nil, nil) }
+        defer { IOObjectRelease(service) }
+        func prop(_ key: String) -> Any? {
+            IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        let data = prop("BatteryData") as? [String: Any] ?? [:]
+        func number(_ key: String) -> Double? { ((prop(key) ?? data[key]) as? NSNumber)?.doubleValue }
+        let cycles = number("CycleCount").map { Int($0) }
+        guard let full = number("NominalChargeCapacity") ?? number("AppleRawMaxCapacity"),
+              let design = number("DesignCapacity"), design > 0 else { return (nil, cycles) }
+        return (Int((min(full / design, 1) * 100).rounded()), cycles)
+    }
+
+    // MARK: Disk activity
+
+    /// (read, write) bytes/s summed over all block storage drivers since the previous call;
+    /// nil on the first call. Registry reads only, allowed in the App Sandbox.
+    public func diskIORates() -> (read: Double, write: Double)? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"),
+                                           &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var read: UInt64 = 0, write: UInt64 = 0
+        var entry = IOIteratorNext(iterator)
+        while entry != 0 {
+            if let stats = IORegistryEntryCreateCFProperty(entry, "Statistics" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? [String: Any] {
+                read &+= (stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
+                write &+= (stats["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
+            }
+            IOObjectRelease(entry)
+            entry = IOIteratorNext(iterator)
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        defer { prevDisk = (read, write, now) }
+        guard let p = prevDisk, now > p.time else { return nil }
+        let dt = now - p.time
+        return (Double(read >= p.read ? read - p.read : 0) / dt, Double(write >= p.write ? write - p.write : 0) / dt)
+    }
+
     // MARK: GPU
 
     /// Highest "Device Utilization %" reported by any IOAccelerator (Apple Silicon, Intel, AMD).
@@ -291,6 +370,61 @@ public final class LocalStatsReader {
             }
             IOObjectRelease(entry)
             entry = IOIteratorNext(iterator)
+        }
+        return best
+    }
+}
+
+/// Small system facts: load average, boot time, local IP, core layout.
+public enum SystemInfo {
+    public static func loadAverage() -> [Double] {
+        var l = [Double](repeating: 0, count: 3)
+        return getloadavg(&l, 3) == 3 ? l : []
+    }
+
+    /// Wall-clock boot time (unlike `systemUptime`, includes time asleep).
+    public static func bootTime() -> Date? {
+        var tv = timeval()
+        var len = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &tv, &len, nil, 0) == 0, tv.tv_sec > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(tv.tv_sec) + TimeInterval(tv.tv_usec) / 1e6)
+    }
+
+    /// "4P + 4E" on Apple Silicon, nil on Intel.
+    public static let coreLayout: String? = {
+        func int(_ name: String) -> Int32? {
+            var v: Int32 = 0
+            var len = MemoryLayout<Int32>.size
+            return sysctlbyname(name, &v, &len, nil, 0) == 0 ? v : nil
+        }
+        guard let levels = int("hw.nperflevels"), levels >= 2,
+              let p = int("hw.perflevel0.logicalcpu"), let e = int("hw.perflevel1.logicalcpu") else { return nil }
+        return "\(p)P + \(e)E"
+    }()
+
+    /// IPv4 of the primary interface (en0 first, then other en*, then the rest; no link-local).
+    public static func localIPv4() -> String? {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return nil }
+        defer { freeifaddrs(ifap) }
+        var best: String?
+        var bestRank = Int.max
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let ifa = p.pointee
+            guard let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let flags = Int32(ifa.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0 else { continue }
+            let name = String(cString: ifa.ifa_name)
+            let rank = name == "en0" ? 0 : name.hasPrefix("en") ? 1 : name.hasPrefix("bridge") ? 6
+                : name.hasPrefix("utun") ? 8 : 5
+            guard rank < bestRank else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let ip = String(cString: host)
+            if ip.hasPrefix("169.254.") { continue }
+            best = ip
+            bestRank = rank
         }
         return best
     }

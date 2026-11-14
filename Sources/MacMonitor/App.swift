@@ -57,7 +57,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #endif
         panel = DesktopPanel(sampler: sampler, remotes: remotes, prefs: prefs)
         panel.locked = UserDefaults.standard.bool(forKey: Keys.locked)
-        if UserDefaults.standard.bool(forKey: Keys.visible) && !snapshotMode { panel.orderFront(nil) }
+        if UserDefaults.standard.bool(forKey: Keys.visible) && !snapshotMode {
+            panel.orderFront(nil)
+        } else if !snapshotMode {
+            sampler.panelActive = false
+        }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -73,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tick(sampler.snapshot)
         // Redraw the title right away when menu bar settings change.
         prefs.objectWillChange
-            .sink { [weak self] _ in DispatchQueue.main.async { self?.updateStatusItem(self?.sampler.snapshot) } }
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.updateStatusItem(self?.sampler.latest) } }
             .store(in: &subs)
 
         SnapshotExporter.scheduleIfRequested(sampler: sampler, remotes: remotes, prefs: prefs)
@@ -155,6 +159,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Open Activity Monitor", #selector(openActivityMonitor)))
         menu.addItem(item("Open Disk Utility", #selector(openDiskUtility)))
         #if !APPSTORE
+        menu.addItem(item("Copy Public IP Address", #selector(copyPublicIP)))
+        #endif
+        #if !APPSTORE
         menu.addItem(.separator())
         updateItem = item("Check for Updates…", #selector(checkForUpdates))
         menu.addItem(updateItem)
@@ -200,6 +207,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openActivityMonitor() { openApp(bundleID: "com.apple.ActivityMonitor") }
     @objc private func openDiskUtility() { openApp(bundleID: "com.apple.DiskUtility") }
+
+    #if !APPSTORE
+    /// One HTTPS request to api.ipify.org, only when the user picks the menu item (never polled).
+    @objc private func copyPublicIP() {
+        guard let url = URL(string: "https://api.ipify.org") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        URLSession.shared.dataTask(with: req) { data, _, error in
+            let ip = data.flatMap { String(data: $0, encoding: .utf8) }?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                if let ip, !ip.isEmpty, error == nil {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(ip, forType: .string)
+                    alert.messageText = "Public IP: \(ip)"
+                    alert.informativeText = "Copied to the clipboard."
+                } else {
+                    alert.messageText = "Couldn't get the public IP address"
+                    alert.informativeText = error?.localizedDescription ?? "No response."
+                    alert.alertStyle = .warning
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }.resume()
+    }
+    #endif
 
     private func openApp(bundleID: String) {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return }
@@ -330,6 +365,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleVisible() {
         let show = !panel.isVisible
         if show { panel.orderFront(nil) } else { panel.orderOut(nil) }
+        // Occlusion notifications refine this once the window server has composited the panel.
+        sampler.panelActive = show
         UserDefaults.standard.set(show, forKey: Keys.visible)
     }
 

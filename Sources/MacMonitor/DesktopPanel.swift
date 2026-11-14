@@ -89,6 +89,14 @@ final class DesktopPanel: NSPanel {
                                                name: NSWindow.didMoveNotification, object: self)
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // Pause panel-only sampling and redraws while the panel is hidden or fully covered.
+        NotificationCenter.default.addObserver(self, selector: #selector(occlusionChanged),
+                                               name: NSWindow.didChangeOcclusionStateNotification, object: self)
+    }
+
+    @objc private func occlusionChanged() {
+        if SnapshotExporter.isActive { return }
+        sampler.panelActive = isVisible && occlusionState.contains(.visible)
     }
 
     private func applyAppearance() {
@@ -108,6 +116,8 @@ final class DesktopPanel: NSPanel {
     private func currentLayoutKey() -> [Int] {
         let s = sampler.snapshot
         var key = [s.volumes.count, s.battery == nil ? 0 : 1, s.gpu == nil ? 0 : 1,
+                   s.diskIO == nil ? 0 : 1, s.perCore.count, s.load.isEmpty ? 0 : 1,
+                   (s.battery?.healthPercent ?? s.battery?.cycles) == nil ? 0 : 1, s.memory.app == nil ? 0 : 1,
                    Int(prefs.size.scale * 100), prefs.sections.count,
                    prefs.sections.map(\.rawValue).sorted().joined().hashValue]
         #if !APPSTORE
